@@ -59,7 +59,7 @@
   #turn{position:fixed;left:0;right:0;top:38%;text-align:center;font-size:72px;font-weight:800;letter-spacing:.14em;color:#fff;text-shadow:0 4px 22px rgba(0,0,0,.75);opacity:0;transition:opacity .25s;pointer-events:none;z-index:4}
   #flash{position:fixed;inset:0;background:#fff;opacity:0;pointer-events:none;z-index:4}
 </style>
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script type="importmap">
 {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
 </script>
@@ -411,12 +411,15 @@ function turnTo(f, ry) {
 }
 function setState(s) { state = s; stateT = 0; }
 
-// ---------- Juego en línea (2 ordenadores, PeerJS) ----------
-// El anfitrión es el muñeco 1 y el invitado el 2. El anfitrión sortea los papeles de cada ronda.
-// El ordenador del que salta manda: elige las letras y decide si acierta o falla; el otro solo lo reproduce.
+// ---------- Juego en línea (2 ordenadores, vía servidor MQTT público por WebSocket) ----------
+// Cada ordenador solo abre una conexión de salida al servidor, así que funciona con cualquier router o red.
+// El anfitrión es el muñeco 1 y el invitado el 2. El ordenador del que salta manda: elige las letras
+// y decide si acierta o falla; el otro solo lo reproduce.
+const BROKERS = ['wss://broker.hivemq.com:8884/mqtt'];
 const net = {
-  online: false, isHost: false, me: 1, conn: null, peer: null,
-  send(m) { if (this.online && this.conn && this.conn.open) try { this.conn.send(m); } catch (e) {} },
+  online: false, isHost: false, me: 1, client: null, topic: '', code: '', peer: null, creator: false,
+  id: Math.random().toString(36).slice(2, 10), lastSeen: 0, joinTimer: null,
+  send(m) { if (this.online && this.client) try { this.client.publish(this.topic, JSON.stringify(Object.assign({}, m, { _from: this.id }))); } catch (e) {} },
 };
 function isAuthority() { return !net.online || net.me === jumper; }
 function requestRound() {
@@ -442,44 +445,92 @@ function showLobby(html) { lobby.style.display = 'flex'; lobbyMsg.innerHTML = ht
 function hideLobby() { lobby.style.display = 'none'; }
 function roomLink(code) { return location.href.split('#')[0] + '#' + code; }
 function newCode() { const c = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s = ''; for (let i = 0; i < 6; i++) s += c[Math.floor(Math.random() * c.length)]; return s; }
-function attach(conn) {
-  net.conn = conn;
-  conn.on('open', () => { net.online = true; hideLobby(); updateMarker(); sfx.ok(); });
-  conn.on('data', onNet);
-  conn.on('close', () => { net.online = false; updateMarker(); showLobby('<b>Se ha cortado la conexión.</b><br><button id="lobbyok">Volver</button>'); document.getElementById('lobbyok').onclick = () => { hideLobby(); backToIntro(); }; });
+function lobbyError(msg) {
+  showLobby(msg + '<br><button id="lobbyretry">Reintentar</button> <button id="lobbyok">Cerrar</button>');
+  document.getElementById('lobbyretry').onclick = () => connectRoom(net.code, net.creator);
+  document.getElementById('lobbyok').onclick = () => { leaveRoom(); hideLobby(); };
 }
-function hostGame() {
-  if (!window.Peer) return showLobby('No se ha podido cargar la conexión en línea (PeerJS). Comprueba la conexión a internet.<br><button id="lobbyok">Cerrar</button>'), document.getElementById('lobbyok').onclick = hideLobby;
-  const code = newCode();
-  net.isHost = true; net.me = 1;
-  showLobby('Creando sala…');
-  net.peer = new Peer('bajoelcanon-' + code);
-  net.peer.on('open', () => {
-    const link = roomLink(code);
-    showLobby(`Pásale este enlace a la otra persona:<br><input id="lobbylink" readonly value="${link}"><br><button id="lobbycopy">Copiar enlace</button><div class="small">Sala ${code} · esperando a que entre…</div>`);
-    document.getElementById('lobbycopy').onclick = () => { const i = document.getElementById('lobbylink'); i.select(); try { navigator.clipboard.writeText(link); } catch (e) { document.execCommand('copy'); } };
+function leaveRoom() {
+  clearTimeout(net.joinTimer);
+  if (net.client) { try { if (net.online) net.client.publish(net.topic, JSON.stringify({ t: 'bye', _from: net.id })); net.client.end(true); } catch (e) {} }
+  net.client = null; net.online = false; net.peer = null; updateMarker();
+}
+function waitingScreen() {
+  const link = roomLink(net.code);
+  showLobby(`Pásale este enlace a la otra persona (o que escriba el código <b>${net.code}</b>):<br><input id="lobbylink" readonly value="${link}"><br><button id="lobbycopy">Copiar enlace</button> <button id="lobbyok">Cancelar</button><div class="small">Esperando a que entre la otra persona…</div>`);
+  document.getElementById('lobbycopy').onclick = () => { const i = document.getElementById('lobbylink'); i.select(); try { navigator.clipboard.writeText(link); } catch (e) { try { document.execCommand('copy'); } catch (e2) {} } };
+  document.getElementById('lobbyok').onclick = () => { leaveRoom(); hideLobby(); };
+}
+function hello() { try { net.client.publish(net.topic, JSON.stringify({ t: 'hello', _from: net.id, creator: net.creator })); } catch (e) {} }
+function pair(m) {
+  clearTimeout(net.joinTimer);
+  net.peer = m._from;
+  // manda quien creó la sala; si los dos (o ninguno) la crearon, decide el identificador menor
+  net.isHost = (net.creator !== !!m.creator) ? net.creator : net.id < m._from;
+  net.me = net.isHost ? 1 : 2; net.online = true; net.lastSeen = performance.now();
+  hideLobby(); updateMarker(); sfx.ok();
+}
+function lost() {
+  if (!net.online) return;
+  leaveRoom();
+  showLobby('<b>Se ha cortado la conexión con la otra persona.</b><br><button id="lobbyok">Volver</button>');
+  document.getElementById('lobbyok').onclick = () => { hideLobby(); backToIntro(); };
+}
+function connectRoom(code, creator, brokerIdx = 0) {
+  if (!window.mqtt) return lobbyError('No se ha podido cargar la conexión en línea. Comprueba la conexión a internet.');
+  leaveRoom();
+  net.code = code; net.creator = creator; net.topic = 'bajoelcanon/v1/' + code;
+  showLobby(creator ? 'Creando sala…' : 'Entrando en la sala ' + code + '…');
+  let c;
+  try { c = mqtt.connect(BROKERS[brokerIdx], { clientId: 'bec_' + net.id + '_' + Math.random().toString(36).slice(2, 6), clean: true, connectTimeout: 8000, reconnectPeriod: 2000, keepalive: 20 }); }
+  catch (e) { return lobbyError('No se ha podido conectar con el servidor.'); }
+  net.client = c;
+  let connected = false;
+  const failT = setTimeout(() => { if (!connected && net.client === c) lobbyError('No se ha podido conectar con el servidor de juego en línea.'); }, 12000);
+  c.on('connect', () => {
+    connected = true; clearTimeout(failT);
+    c.subscribe(net.topic, { qos: 1 }, () => {
+      hello();
+      if (creator) waitingScreen();
+      else {
+        showLobby('Buscando a la otra persona en la sala ' + code + '…<br><button id="lobbyok">Cancelar</button>');
+        document.getElementById('lobbyok').onclick = () => { leaveRoom(); hideLobby(); };
+        net.joinTimer = setTimeout(() => { if (!net.online && net.client === c) {
+          showLobby('Nadie ha respondido todavía en la sala ' + code + '.<br>Comprueba que la otra persona ha creado la sala y la tiene abierta. Sigo esperando…<br><button id="lobbyok">Cancelar</button>');
+          document.getElementById('lobbyok').onclick = () => { leaveRoom(); hideLobby(); };
+        } }, 15000);
+      }
+    });
   });
-  net.peer.on('connection', c => { if (net.conn && net.conn.open) return c.close(); attach(c); });
-  net.peer.on('error', e => showLobby('Error de conexión: ' + String(e.type || e).replace(/[<>&]/g, '') + '<br><button id="lobbyok">Cerrar</button>') || (document.getElementById('lobbyok').onclick = hideLobby));
+  c.on('message', (topic, buf) => {
+    let m; try { m = JSON.parse(buf.toString()); } catch (e) { return; }
+    if (!m || m._from === net.id || typeof m.t !== 'string') return;
+    if (m.t === 'hello') { if (!net.online || net.peer !== m._from) { pair(m); hello(); } return; }
+    if (m._from !== net.peer) return;
+    net.lastSeen = performance.now();
+    if (m.t === 'ping') return;
+    if (m.t === 'bye') return lost();
+    onNet(m);
+  });
+  c.on('error', () => { if (!connected && net.client === c) { clearTimeout(failT); lobbyError('Error de conexión con el servidor de juego en línea.'); } });
 }
-function joinGame(code) {
-  if (!window.Peer) return showLobby('No se ha podido cargar la conexión en línea (PeerJS). Comprueba la conexión a internet.');
-  code = String(code).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
-  net.isHost = false; net.me = 2;
-  showLobby('Entrando en la sala ' + code + '…');
-  net.peer = new Peer();
-  net.peer.on('open', () => attach(net.peer.connect('bajoelcanon-' + code, { reliable: true })));
-  net.peer.on('error', e => { showLobby('No se ha podido entrar en la sala (' + String(e.type || e).replace(/[<>&]/g, '') + ').<br><button id="lobbyok">Cerrar</button>'); document.getElementById('lobbyok').onclick = hideLobby; });
-}
+setInterval(() => {
+  if (!net.online) return;
+  net.send({ t: 'ping' });
+  if (performance.now() - net.lastSeen > 15000) lost();
+}, 3000);
+addEventListener('pagehide', () => { if (net.online) try { net.client.publish(net.topic, JSON.stringify({ t: 'bye', _from: net.id })); } catch (e) {} });
 function askJoin() {
   showLobby('Escribe el código de la sala:<br><input id="lobbycode" maxlength="6" autocomplete="off"><br><button id="lobbyjoin">Entrar</button> <button id="lobbycancel">Cancelar</button>');
   const inp = document.getElementById('lobbycode'); inp.focus();
-  document.getElementById('lobbyjoin').onclick = () => joinGame(inp.value);
+  const go = () => { const code = inp.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6); if (code.length === 6) connectRoom(code, false); };
+  document.getElementById('lobbyjoin').onclick = go;
+  inp.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Enter') go(); });
   document.getElementById('lobbycancel').onclick = hideLobby;
 }
-document.getElementById('introleft').addEventListener('click', () => { audio(); hostGame(); });
+document.getElementById('introleft').addEventListener('click', () => { audio(); connectRoom(newCode(), true); });
 document.getElementById('introright').addEventListener('click', () => { audio(); askJoin(); });
-if (/^#[A-Za-z0-9]{6}$/.test(location.hash)) setTimeout(() => joinGame(location.hash.slice(1)), 300);
+if (/^#[A-Za-z0-9]{6}$/.test(location.hash)) setTimeout(() => connectRoom(location.hash.slice(1).toUpperCase(), false), 300);
 
 // ---------- Ventana falsa "You got mail" y modo a ciegas ----------
 const POPUP_FROM = 10, POPUP_CHANCE = 0.25, BLIND_EXTRA = 0.5, POPUP_EXTRA = 2;
