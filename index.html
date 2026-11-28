@@ -398,12 +398,17 @@ function newRound(roles, cut, fromNet) {
   setState('intro');
   if (cut) stateT = 0.4;     // tras el corte la primera letra llega a los ~2 s
 }
-// Tras el disparo: si era el turno del jugador 1, corte y turno del jugador 2; si no, al inicio
-function endTurn() {
-  if (turn === 1) {
-    if (!net.online || net.isHost) { turn = 2; newRound({ front: 1, jumper: 2 }, true); }
-    else setState('waitturn');                     // el invitado espera la ronda del anfitrión
-  } else backToIntro();
+// Tras el disparo se acaba la partida y se vuelve al inicio
+function endTurn() { backToIntro(); }
+// Después de cada salto acertado: corte, se cambian los papeles y salta el otro jugador
+function swapTurn() {
+  const prev = jumper; jumper = front; front = prev;
+  const A = figs[front], B = figs[jumper];
+  A.reset(FRONT_POS.clone(), Math.PI / 2);
+  B.reset(new THREE.Vector3(HOLE_X, HOLE_Y, HOLE_Z), Math.PI);
+  side = 1; updateMarker();
+  ui.turn.textContent = `JUGADOR ${jumper}`; ui.turn.style.opacity = 1; turnT = 1.1;
+  setState('swap');
 }
 function turnTo(f, ry) {
   const r0 = f.root.rotation.y; let d = ry - r0; d = Math.atan2(Math.sin(d), Math.cos(d));
@@ -431,9 +436,16 @@ function onNet(m) {
   if (!m || typeof m.t !== 'string') return;
   if (m.t === 'start' && net.isHost && (state === 'menu' || state === 'result')) newRound();
   else if (m.t === 'round' && !net.isHost) { turn = m.turn === 2 ? 2 : 1; newRound({ front: m.front === 1 ? 1 : 2, jumper: m.jumper === 1 ? 1 : 2 }, !!m.cut, true); }
-  else if (m.t === 'qte' && !isAuthority() && LETTERS.includes(m.target)) nextQTE({ target: m.target });
+  else if (m.t === 'qte' && LETTERS.includes(m.target)) {
+    // si este ordenador aún no ha hecho el cambio de turno (va con retraso), lo hace ahora
+    if ((m.jumper === 1 || m.jumper === 2) && m.jumper !== jumper && (state === 'jump' || state === 'qte' || state === 'wait')) {
+      if (state === 'jump') { const B = figs[jumper]; B.tween = null; }
+      swapTurn();
+    }
+    if (!isAuthority()) nextQTE({ target: m.target });
+  }
   else if (m.t === 'ok' && !isAuthority() && state === 'qte') success(true);
-  else if (m.t === 'fail' && !isAuthority() && (state === 'qte' || state === 'wait' || state === 'jump')) fail(true);
+  else if (m.t === 'fail' && !isAuthority() && (state === 'qte' || state === 'wait' || state === 'jump' || state === 'swap')) fail(true);
 }
 // Marca sin texto encima de TU muñeco cuando se juega en línea
 const marker = new THREE.Mesh(new THREE.ConeGeometry(0.5, 0.9, 4), new THREE.MeshBasicMaterial({ color: 0xffffff }));
@@ -634,7 +646,7 @@ function nextQTE(remote) {
   ui.qte.style.display = 'flex'; ui.pad.style.display = isAuthority() ? 'flex' : 'none';
   setState('qte');
   if (remote) { sfx.tick(); return; }                  // el que mira ve la letra, pero no la ventana ni el modo a ciegas
-  net.send({ t: 'qte', target });
+  net.send({ t: 'qte', target, jumper, streak });
   if (blind) { announce(target); return; }
   sfx.tick();
   // a partir del salto 10, 25 % de que salga la ventana falsa en lugar de la letra
@@ -748,7 +760,8 @@ function tick() {
     if (flashLeft > 0) { flashLeft -= dt; if (flashLeft <= 0) ui.key.textContent = '?'; }
     ui.barin.style.width = Math.max(0, timer / curLimit * 100) + '%';
     if (timer <= 0 && isAuthority()) fail();
-  } else if (state === 'jump' && stateT > 1.65) nextQTE();
+  } else if (state === 'jump' && stateT > 1.65) swapTurn();
+  else if (state === 'swap' && stateT > 1.0) nextQTE();
   else if (state === 'shoot') {
     flashSprite.material.opacity = Math.max(0, 1 - stateT * 6); flashSprite.scale.setScalar(4 + stateT * 6);
     if (stateT > 0.2) flashSprite.visible = false;
