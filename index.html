@@ -56,6 +56,7 @@
   #lobbymsg button{margin-top:12px;background:#fff;color:#111;border:0;padding:9px 18px;font-size:14px;border-radius:6px;cursor:pointer}
   #lobbymsg .small{font-size:12px;opacity:.7;margin-top:8px}
   .introimg2{cursor:pointer}
+  #turn{position:fixed;left:0;right:0;top:38%;text-align:center;font-size:72px;font-weight:800;letter-spacing:.14em;color:#fff;text-shadow:0 4px 22px rgba(0,0,0,.75);opacity:0;transition:opacity .25s;pointer-events:none;z-index:4}
   #flash{position:fixed;inset:0;background:#fff;opacity:0;pointer-events:none;z-index:4}
 </style>
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
@@ -68,6 +69,7 @@
 <div id="banner"></div>
 <div id="level"></div>
 <div id="levelup"></div>
+<div id="turn"></div>
 <div id="streak"></div>
 <div id="qte"><div id="popup"><img id="popimg" alt="You got mail" draggable="false"><div class="hot" id="pclose"></div><div class="hot" id="paccept"></div></div><div id="key">W</div><div id="bar"><div id="barin"></div></div><div id="who"></div></div>
 <div id="pad"><button data-k="W">W</button><button data-k="A">A</button><button data-k="S">S</button><button data-k="D">D</button></div>
@@ -341,7 +343,7 @@ const ui = {
   qte: document.getElementById('qte'), key: document.getElementById('key'), barin: document.getElementById('barin'),
   who: document.getElementById('who'), pad: document.getElementById('pad'),
   overlay: document.getElementById('overlay'), panel: document.getElementById('panel'),
-  s1: document.getElementById('s1'), level: document.getElementById('level'), levelUp: document.getElementById('levelup'), s2: document.getElementById('s2'),
+  s1: document.getElementById('s1'), level: document.getElementById('level'), turn: document.getElementById('turn'), levelUp: document.getElementById('levelup'), s2: document.getElementById('s2'),
 };
 const score = { 1: 0, 2: 0 };
 const LETTERS = ['W', 'A', 'S', 'D'];
@@ -364,12 +366,14 @@ let state = 'menu', front = 1, jumper = 2, side = 1, streak = 0, target = 'W', l
 
 function colorName(id) { return `JUGADOR ${id}`; }
 
-function newRound(roles) {
+// Partida = 2 turnos: primero salta el jugador 1; cuando falla, corte y salta el jugador 2.
+let turn = 1, turnT = 0;
+function newRound(roles, cut, fromNet) {
   ui.overlay.style.display = 'none';
   document.getElementById('intro').style.display = 'none';
   if (roles) { front = roles.front; jumper = roles.jumper; }
-  else if (Math.random() < 0.5) { front = 1; jumper = 2; } else { front = 2; jumper = 1; }
-  if (net.online && net.isHost && !roles) net.send({ t: 'round', front, jumper });
+  else { turn = 1; front = 2; jumper = 1; }
+  if (net.online && net.isHost && !fromNet) net.send({ t: 'round', front, jumper, cut: !!cut, turn });
   updateMarker();
   const A = figs[front], B = figs[jumper];
   A.root.visible = B.root.visible = true;
@@ -377,14 +381,29 @@ function newRound(roles) {
   score[1] = 0; score[2] = 0; updateScore();   // cada ronda empieza de cero
   A.reset(new THREE.Vector3(FRONT_POS.x, FRONT_POS.y, 6), Math.PI);
   B.reset(new THREE.Vector3(HOLE_X, HOLE_Y, 15), Math.PI);
-  // Entrada caminando
-  const a0 = A.root.position.clone(), b0 = B.root.position.clone();
-  A.anim('walk'); B.anim('walk');
-  A.tween = { t: 0, d: 2.2, fn: k => A.root.position.lerpVectors(a0, FRONT_POS, k), done: () => { A.anim('idle'); turnTo(A, Math.PI / 2); } };
-  B.tween = { t: 0, d: 2.2, fn: k => B.root.position.lerpVectors(b0, new THREE.Vector3(HOLE_X, HOLE_Y, HOLE_Z), k), done: () => B.anim('idle') };
+  if (cut) {
+    // corte: los muñecos aparecen ya en su sitio con los papeles cambiados
+    A.reset(FRONT_POS.clone(), Math.PI / 2);
+    B.reset(new THREE.Vector3(HOLE_X, HOLE_Y, HOLE_Z), Math.PI);
+  } else {
+    // Entrada caminando
+    const a0 = A.root.position.clone(), b0 = B.root.position.clone();
+    A.anim('walk'); B.anim('walk');
+    A.tween = { t: 0, d: 2.2, fn: k => A.root.position.lerpVectors(a0, FRONT_POS, k), done: () => { A.anim('idle'); turnTo(A, Math.PI / 2); } };
+    B.tween = { t: 0, d: 2.2, fn: k => B.root.position.lerpVectors(b0, new THREE.Vector3(HOLE_X, HOLE_Y, HOLE_Z), k), done: () => B.anim('idle') };
+  }
+  ui.turn.textContent = `JUGADOR ${jumper}`; ui.turn.style.opacity = 1; turnT = 2.0;
   ui.banner.innerHTML = `${colorName(front)} DELANTE DEL ARMA &nbsp;·&nbsp; ${colorName(jumper)} SALTA EL HUECO`;
   ui.streak.textContent = '';
   setState('intro');
+  if (cut) stateT = 0.4;     // tras el corte la primera letra llega a los ~2 s
+}
+// Tras el disparo: si era el turno del jugador 1, corte y turno del jugador 2; si no, al inicio
+function endTurn() {
+  if (turn === 1) {
+    if (!net.online || net.isHost) { turn = 2; newRound({ front: 1, jumper: 2 }, true); }
+    else setState('waitturn');                     // el invitado espera la ronda del anfitrión
+  } else backToIntro();
 }
 function turnTo(f, ry) {
   const r0 = f.root.rotation.y; let d = ry - r0; d = Math.atan2(Math.sin(d), Math.cos(d));
@@ -408,7 +427,7 @@ function requestRound() {
 function onNet(m) {
   if (!m || typeof m.t !== 'string') return;
   if (m.t === 'start' && net.isHost && (state === 'menu' || state === 'result')) newRound();
-  else if (m.t === 'round' && !net.isHost) newRound({ front: m.front === 1 ? 1 : 2, jumper: m.jumper === 1 ? 1 : 2 });
+  else if (m.t === 'round' && !net.isHost) { turn = m.turn === 2 ? 2 : 1; newRound({ front: m.front === 1 ? 1 : 2, jumper: m.jumper === 1 ? 1 : 2 }, !!m.cut, true); }
   else if (m.t === 'qte' && !isAuthority() && LETTERS.includes(m.target)) nextQTE({ target: m.target });
   else if (m.t === 'ok' && !isAuthority() && state === 'qte') success(true);
   else if (m.t === 'fail' && !isAuthority() && (state === 'qte' || state === 'wait' || state === 'jump')) fail(true);
@@ -669,6 +688,7 @@ function tick() {
   requestAnimationFrame(tick);
   const dt = Math.min(clock.getDelta(), 0.05);
   stateT += dt;
+  if (turnT > 0) { turnT -= dt; if (turnT <= 0) ui.turn.style.opacity = 0; }
   if (levelUpT > 0) { levelUpT -= dt; if (levelUpT <= 0) ui.levelUp.style.opacity = 0; }
 
   if (state === 'intro' && stateT > 2.6) { ui.banner.innerHTML += ''; nextQTE(); }
@@ -683,7 +703,7 @@ function tick() {
     if (stateT > 0.2) flashSprite.visible = false;
     flashLight.intensity = Math.max(0, 250 * (1 - stateT * 8));
     tracer.material.opacity = Math.max(0, 1 - stateT * 5); if (stateT > 0.25) tracer.visible = false;
-    if (stateT > 2.0) backToIntro();
+    if (stateT > 2.0) endTurn();
   }
   for (let i = smoke.length - 1; i >= 0; i--) {
     const s = smoke[i]; s.life -= dt; s.m.position.addScaledVector(s.v, dt); s.v.multiplyScalar(0.96); s.v.y += dt * 0.6;
